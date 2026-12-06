@@ -1,0 +1,553 @@
+name: Build ParakeetKeyboard IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Générer tous les fichiers du projet (avec NVIDIA Parakeet Core ML)
+        run: |
+          mkdir -p Shared App KeyboardExtension
+
+          cat << 'EOF' > Shared/SharedConstants.swift
+          import Foundation
+          import UIKit
+
+          enum SharedConstants {
+              static let urlScheme = "parakeetkeyboard"
+              static let dictateURL = URL(string: "\(urlScheme)://dictate")!
+          }
+
+          enum SharedBridge {
+              static func saveTranscript(_ text: String) {
+                  let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard !cleaned.isEmpty else { return }
+                  UIPasteboard.general.string = cleaned
+              }
+
+              static func readTranscript() -> String? {
+                  UIPasteboard.general.string
+              }
+          }
+          EOF
+
+          cat << 'EOF' > App/ParakeetKeyboardApp.swift
+          import SwiftUI
+
+          @main
+          struct ParakeetKeyboardApp: App {
+              @StateObject private var dictationManager = DictationManager()
+
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView(manager: dictationManager)
+                          .task {
+                              await dictationManager.loadModelIfNeeded()
+                          }
+                          .onOpenURL { url in
+                              if url.scheme == SharedConstants.urlScheme {
+                                  dictationManager.startDictation()
+                              }
+                          }
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > App/ContentView.swift
+          import SwiftUI
+          import Combine
+          import AVFoundation
+          import ParakeetTDT
+
+          @MainActor
+          final class DictationManager: ObservableObject {
+              @Published var isModelReady = false
+              @Published var isLoadingModel = false
+              @Published var isRecording = false
+              @Published var isTranscribing = false
+              @Published var transcript = ""
+              @Published var statusMessage = "Préparation du modèle NVIDIA Parakeet…"
+
+              private var transcriber: ParakeetTranscriber?
+              private var audioRecorder: AVAudioRecorder?
+              private let recordingURL = FileManager.default.temporaryDirectory
+                  .appendingPathComponent("parakeet_recording.wav")
+
+              func loadModelIfNeeded() async {
+                  guard transcriber == nil, !isLoadingModel else { return }
+                  isLoadingModel = true
+                  statusMessage = "Téléchargement / chargement de Parakeet v3 (~450 Mo la 1re fois)…"
+
+                  do {
+                      let loaded = try await ParakeetTranscriber.fromHuggingFace(computeUnits: .ane)
+                      self.transcriber = loaded
+                      self.isModelReady = true
+                      self.statusMessage = "Modèle Parakeet prêt (100 % local, multilingue)."
+                  } catch {
+                      self.statusMessage = "Erreur chargement Parakeet : \(error.localizedDescription)"
+                  }
+
+                  isLoadingModel = false
+              }
+
+              func toggleDictation() {
+                  if isRecording {
+                      stopAndTranscribe()
+                  } else {
+                      startDictation()
+                  }
+              }
+
+              func startDictation() {
+                  guard !isRecording, !isTranscribing else { return }
+
+                  AVAudioApplication.requestRecordPermission { [weak self] granted in
+                      Task { @MainActor in
+                          guard let self else { return }
+                          if granted {
+                              self.beginRecording()
+                          } else {
+                              self.statusMessage = "Autorisation micro refusée dans Réglages."
+                          }
+                      }
+                  }
+              }
+
+              private func beginRecording() {
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
+                      try session.setActive(true)
+
+                      let settings: [String: Any] = [
+                          AVFormatIDKey: Int(kAudioFormatLinearPCM),
+                          AVSampleRateKey: 16000.0,
+                          AVNumberOfChannelsKey: 1,
+                          AVLinearPCMBitDepthKey: 16,
+                          AVLinearPCMIsFloatKey: false,
+                          AVLinearPCMIsBigEndianKey: false
+                      ]
+
+                      let recorder = try AVAudioRecorder(url: recordingURL, settings: settings)
+                      recorder.record()
+                      self.audioRecorder = recorder
+                      self.isRecording = true
+                      self.transcript = ""
+                      self.statusMessage = "Enregistrement en cours… Parle puis appuie sur Arrêter."
+                  } catch {
+                      self.statusMessage = "Erreur micro : \(error.localizedDescription)"
+                  }
+              }
+
+              func stopAndTranscribe() {
+                  guard isRecording else { return }
+                  audioRecorder?.stop()
+                  audioRecorder = nil
+                  isRecording = false
+
+                  Task {
+                      if transcriber == nil {
+                          await loadModelIfNeeded()
+                      }
+                      guard let currentTranscriber = transcriber else {
+                          statusMessage = "Impossible de transcrire : le modèle Parakeet n'est pas chargé."
+                          return
+                      }
+
+                      isTranscribing = true
+                      statusMessage = "Transcription locale avec NVIDIA Parakeet…"
+
+                      do {
+                          let fileURL = recordingURL
+                          let result = try await Task.detached(priority: .userInitiated) {
+                              try currentTranscriber.transcribe(audioURL: fileURL)
+                          }.value
+
+                          let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                          transcript = text
+                          SharedBridge.saveTranscript(text)
+                          statusMessage = text.isEmpty
+                              ? "Aucune parole détectée."
+                              : String(format: "Transcrit (%.0fx temps réel) et copié ! Reviens dans ton message.", result.rtfx)
+                      } catch {
+                          statusMessage = "Erreur transcription Parakeet : \(error.localizedDescription)"
+                      }
+
+                      isTranscribing = false
+                  }
+              }
+          }
+
+          struct ContentView: View {
+              @ObservedObject var manager: DictationManager
+
+              var body: some View {
+                  VStack(spacing: 22) {
+                      Text("ParakeetKeyboard")
+                          .font(.title2.bold())
+
+                      HStack(spacing: 8) {
+                          if manager.isLoadingModel || manager.isTranscribing {
+                              ProgressView()
+                          }
+                          Text(manager.statusMessage)
+                              .font(.subheadline)
+                              .foregroundStyle(.secondary)
+                              .multilineTextAlignment(.center)
+                      }
+                      .padding(.horizontal)
+
+                      ScrollView {
+                          Text(manager.transcript.isEmpty ? "Ton texte transcrit par Parakeet apparaîtra ici…" : manager.transcript)
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                              .padding()
+                      }
+                      .frame(maxHeight: 220)
+                      .background(Color(.secondarySystemBackground))
+                      .clipShape(RoundedRectangle(cornerRadius: 14))
+                      .padding(.horizontal)
+
+                      Button {
+                          manager.toggleDictation()
+                      } label: {
+                          Label(
+                              manager.isRecording ? "Arrêter et transcrire" : "Dicter (Parakeet)",
+                              systemImage: manager.isRecording ? "stop.circle.fill" : "mic.fill"
+                          )
+                          .font(.headline)
+                          .frame(maxWidth: .infinity)
+                          .padding()
+                          .background(manager.isRecording ? Color.red : Color.blue)
+                          .foregroundStyle(.white)
+                          .clipShape(RoundedRectangle(cornerRadius: 14))
+                      }
+                      .disabled(manager.isTranscribing)
+                      .padding(.horizontal)
+
+                      if !manager.transcript.isEmpty {
+                          Button("Copier pour le clavier") {
+                              SharedBridge.saveTranscript(manager.transcript)
+                              manager.statusMessage = "Copié ! Appuie sur « Insérer la dictée » dans ton clavier."
+                          }
+                          .buttonStyle(.bordered)
+                      }
+
+                      if !manager.isModelReady && !manager.isLoadingModel {
+                          Button("Télécharger le modèle Parakeet") {
+                              Task { await manager.loadModelIfNeeded() }
+                          }
+                          .buttonStyle(.bordered)
+                      }
+
+                      Spacer()
+                  }
+                  .padding(.top, 32)
+              }
+          }
+          EOF
+
+          cat << 'EOF' > KeyboardExtension/KeyboardViewController.swift
+          import UIKit
+          import ObjectiveC.runtime
+
+          final class KeyboardViewController: UIInputViewController {
+
+              private let dictateButton = UIButton(type: .system)
+              private let insertButton = UIButton(type: .system)
+              private let globeButton = UIButton(type: .system)
+              private let spaceButton = UIButton(type: .system)
+              private let backspaceButton = UIButton(type: .system)
+              private let returnButton = UIButton(type: .system)
+              private let statusLabel = UILabel()
+              private var lastInsertedText: String?
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  setupUI()
+              }
+
+              override func viewWillAppear(_ animated: Bool) {
+                  super.viewWillAppear(animated)
+                  updateAccessStatus()
+                  autoInsertIfNewTranscript()
+              }
+
+              private func setupUI() {
+                  view.backgroundColor = .secondarySystemBackground
+
+                  var dictateConfig = UIButton.Configuration.filled()
+                  dictateConfig.title = "🎙️ Dicter (Parakeet)"
+                  dictateConfig.baseBackgroundColor = .systemBlue
+                  dictateConfig.baseForegroundColor = .white
+                  dictateConfig.cornerStyle = .medium
+                  dictateConfig.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 14, bottom: 12, trailing: 14)
+                  dictateButton.configuration = dictateConfig
+                  dictateButton.addTarget(self, action: #selector(didTapDictate), for: .touchUpInside)
+
+                  var insertConfig = UIButton.Configuration.tinted()
+                  insertConfig.title = "📋 Coller"
+                  insertConfig.cornerStyle = .medium
+                  insertConfig.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12)
+                  insertButton.configuration = insertConfig
+                  insertButton.addTarget(self, action: #selector(didTapInsert), for: .touchUpInside)
+
+                  let topRow = UIStackView(arrangedSubviews: [dictateButton, insertButton])
+                  topRow.axis = .horizontal
+                  topRow.spacing = 8
+                  insertButton.widthAnchor.constraint(equalToConstant: 105).isActive = true
+
+                  // Rangée de ponctuation
+                  let punctMarks = [",", ".", "?", "!", "'", "-"]
+                  let punctButtons = punctMarks.map { mark -> UIButton in
+                      let btn = UIButton(type: .system)
+                      var cfg = UIButton.Configuration.gray()
+                      cfg.title = mark
+                      cfg.cornerStyle = .small
+                      btn.configuration = cfg
+                      btn.addTarget(self, action: #selector(didTapPunctuation(_:)), for: .touchUpInside)
+                      return btn
+                  }
+                  let punctRow = UIStackView(arrangedSubviews: punctButtons)
+                  punctRow.axis = .horizontal
+                  punctRow.distribution = .fillEqually
+                  punctRow.spacing = 6
+
+                  // Rangée du bas : Globe, Espace, Effacer, Entrée
+                  var globeConfig = UIButton.Configuration.gray()
+                  globeConfig.image = UIImage(systemName: "globe")
+                  globeConfig.cornerStyle = .small
+                  globeButton.configuration = globeConfig
+                  globeButton.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
+
+                  var spaceConfig = UIButton.Configuration.gray()
+                  spaceConfig.title = "Espace"
+                  spaceConfig.cornerStyle = .small
+                  spaceButton.configuration = spaceConfig
+                  spaceButton.addTarget(self, action: #selector(didTapSpace), for: .touchUpInside)
+
+                  var backConfig = UIButton.Configuration.gray()
+                  backConfig.image = UIImage(systemName: "delete.left")
+                  backConfig.cornerStyle = .small
+                  backspaceButton.configuration = backConfig
+                  backspaceButton.addTarget(self, action: #selector(didTapBackspace), for: .touchUpInside)
+
+                  var retConfig = UIButton.Configuration.tinted()
+                  retConfig.image = UIImage(systemName: "return")
+                  retConfig.cornerStyle = .small
+                  returnButton.configuration = retConfig
+                  returnButton.addTarget(self, action: #selector(didTapReturn), for: .touchUpInside)
+
+                  let bottomRow = UIStackView(arrangedSubviews: [globeButton, spaceButton, backspaceButton, returnButton])
+                  bottomRow.axis = .horizontal
+                  bottomRow.spacing = 6
+                  globeButton.widthAnchor.constraint(equalToConstant: 46).isActive = true
+                  backspaceButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
+                  returnButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
+
+                  statusLabel.font = .systemFont(ofSize: 11)
+                  statusLabel.textColor = .secondaryLabel
+                  statusLabel.textAlignment = .center
+                  statusLabel.numberOfLines = 2
+
+                  let mainStack = UIStackView(arrangedSubviews: [topRow, punctRow, bottomRow, statusLabel])
+                  mainStack.axis = .vertical
+                  mainStack.spacing = 8
+                  mainStack.translatesAutoresizingMaskIntoConstraints = false
+
+                  view.addSubview(mainStack)
+                  NSLayoutConstraint.activate([
+                      mainStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 10),
+                      mainStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
+                      mainStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+                      mainStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
+                  ])
+              }
+
+              private func updateAccessStatus() {
+                  if hasFullAccess {
+                      statusLabel.text = "Parakeet v3 prêt (FR / EN / Multilingue)"
+                  } else {
+                      statusLabel.text = "Active « Autoriser l'accès complet » dans Réglages > Clavier > ParakeetKeyboard"
+                  }
+              }
+
+              private func autoInsertIfNewTranscript() {
+                  guard hasFullAccess,
+                        let text = SharedBridge.readTranscript(),
+                        !text.isEmpty,
+                        text != lastInsertedText else { return }
+                  lastInsertedText = text
+                  textDocumentProxy.insertText(text)
+                  statusLabel.text = "Dictée insérée automatiquement."
+              }
+
+              @objc private func didTapDictate() {
+                  guard hasFullAccess else {
+                      statusLabel.text = "Bloqué : active « Autoriser l'accès complet » dans Réglages iOS."
+                      return
+                  }
+                  let opened = openHostApp(url: SharedConstants.dictateURL)
+                  if !opened {
+                      statusLabel.text = "Ouvre l'app ParakeetKeyboard manuellement si iOS bloque le raccourci."
+                  }
+              }
+
+              @objc private func didTapInsert() {
+                  guard hasFullAccess else {
+                      statusLabel.text = "Bloqué : active « Autoriser l'accès complet » dans Réglages iOS."
+                      return
+                  }
+                  if let text = SharedBridge.readTranscript(), !text.isEmpty {
+                      lastInsertedText = text
+                      textDocumentProxy.insertText(text)
+                      statusLabel.text = "Texte collé."
+                  } else {
+                      statusLabel.text = "Aucune dictée trouvée."
+                  }
+              }
+
+              @objc private func didTapPunctuation(_ sender: UIButton) {
+                  if let mark = sender.configuration?.title {
+                      textDocumentProxy.insertText(mark)
+                  }
+              }
+
+              @objc private func didTapSpace() {
+                  textDocumentProxy.insertText(" ")
+              }
+
+              @objc private func didTapBackspace() {
+                  textDocumentProxy.deleteBackward()
+              }
+
+              @objc private func didTapReturn() {
+                  textDocumentProxy.insertText("\n")
+              }
+
+              @discardableResult
+              private func openHostApp(url: URL) -> Bool {
+                  let selector = sel_registerName("openURL:options:completionHandler:")
+                  var responder: UIResponder? = self
+                  while let current = responder {
+                      if current.responds(to: selector),
+                         let method = class_getInstanceMethod(type(of: current), selector) {
+                          let imp = method_getImplementation(method)
+                          typealias OpenFunc = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, Any?) -> Void
+                          let fn = unsafeBitCast(imp, to: OpenFunc.self)
+                          fn(current, selector, url as NSURL, [:] as NSDictionary, nil)
+                          return true
+                      }
+                      responder = current.next
+                  }
+                  return false
+              }
+          }
+          EOF
+
+          cat << 'EOF' > project.yml
+          name: ParakeetKeyboard
+          options:
+            bundleIdPrefix: com.baptiste
+            deploymentTarget:
+              iOS: "17.0"
+          packages:
+            ParakeetCoreML:
+              url: https://github.com/mweinbach/parakeet-coreml-swift
+              exactVersion: "0.1.0"
+          settings:
+            base:
+              SWIFT_VERSION: "5.0"
+              SWIFT_STRICT_CONCURRENCY: "minimal"
+              CODE_SIGNING_ALLOWED: "NO"
+              CODE_SIGNING_REQUIRED: "NO"
+              CODE_SIGN_IDENTITY: ""
+          targets:
+            ParakeetKeyboard:
+              type: application
+              platform: iOS
+              sources:
+                - path: App
+                - path: Shared
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.baptiste.parakeetkeyboard
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+              info:
+                path: App/Info.plist
+                properties:
+                  UILaunchScreen: {}
+                  CFBundleDisplayName: ParakeetKeyboard
+                  NSMicrophoneUsageDescription: "ParakeetKeyboard utilise le micro pour transcrire votre voix en local avec NVIDIA Parakeet."
+                  CFBundleURLTypes:
+                    - CFBundleURLName: com.baptiste.parakeetkeyboard
+                      CFBundleURLSchemes:
+                        - parakeetkeyboard
+              dependencies:
+                - target: KeyboardExtension
+                  embed: true
+                - package: ParakeetCoreML
+                  product: ParakeetTDT
+
+            KeyboardExtension:
+              type: app-extension
+              platform: iOS
+              sources:
+                - path: KeyboardExtension
+                - path: Shared
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.baptiste.parakeetkeyboard.keyboard
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "1"
+                  APPLICATION_EXTENSION_API_ONLY: "YES"
+              info:
+                path: KeyboardExtension/Info.plist
+                properties:
+                  CFBundleDisplayName: ParakeetKeyboard
+                  NSExtension:
+                    NSExtensionAttributes:
+                      IsASCIICapable: false
+                      PrefersRightToLeft: false
+                      PrimaryLanguage: fr-FR
+                      RequestsOpenAccess: true
+                    NSExtensionPointIdentifier: com.apple.keyboard-service
+                    NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          EOF
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Générer le projet Xcode
+        run: xcodegen generate
+
+      - name: Compiler l'application iOS avec ParakeetTDT
+        run: |
+          xcodebuild \
+            -project ParakeetKeyboard.xcodeproj \
+            -scheme ParakeetKeyboard \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Empaqueter en IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ParakeetKeyboard.app Payload/
+          zip -r ParakeetKeyboard.ipa Payload
+
+      - name: Mettre l'IPA à disposition
+        uses: actions/upload-artifact@v4
+        with:
+          name: ParakeetKeyboard-IPA
+          path: ParakeetKeyboard.ipa
